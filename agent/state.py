@@ -6,6 +6,7 @@ HWM, entry prices, trade count, and cycle telemetry live here.
 """
 from __future__ import annotations
 
+import json
 import sqlite3
 import time
 from contextlib import closing
@@ -90,6 +91,22 @@ class Store:
 
     def set_cooldown_until(self, ts: float) -> None:
         self.set_meta("cooldown_until", repr(ts))
+
+    def set_positions(self, positions: list[dict]) -> None:
+        """Latest open-position snapshot (token, qty, price, value, weight, entry,
+        pnl_pct) for the dashboard. Replaced wholesale each cycle."""
+        self.set_meta("positions", json.dumps(positions))
+
+    def get_positions(self) -> list[dict]:
+        raw = self.get_meta("positions")
+        return json.loads(raw) if raw else []
+
+    def set_fng(self, fng: float) -> None:
+        self.set_meta("fng", repr(fng))
+
+    def get_fng(self) -> float | None:
+        v = self.get_meta("fng")
+        return float(v) if v is not None else None
 
     # --- entry prices ----------------------------------------------------------
     def set_entry(self, token: str, price: float) -> None:

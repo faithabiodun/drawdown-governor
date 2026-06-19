@@ -1,0 +1,34 @@
+# systemd unit for the read-only dashboard / API (separate from the trading loop).
+# Install:
+#   sudo cp deploy/drawdown-governor-dashboard.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now drawdown-governor-dashboard
+#
+# Running it as its own service means the monitor stays up even if the trading loop
+# is restarted, and the two can be scaled / firewalled independently.
+
+[Unit]
+Description=Drawdown Governor — dashboard & read-only API
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=dg
+WorkingDirectory=/opt/drawdown-governor
+EnvironmentFile=/opt/drawdown-governor/.env
+# DG_CORS_ORIGINS restricts who may call the API (e.g. your Vercel domain).
+# Default "*" is open; set it to lock down before exposing publicly.
+Environment=DG_CORS_ORIGINS=*
+ExecStart=/opt/drawdown-governor/.venv/bin/python -m uvicorn dashboard.server:app \
+    --host 0.0.0.0 --port 8080
+Restart=always
+RestartSec=5
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/drawdown-governor
+
+[Install]
+WantedBy=multi-user.target

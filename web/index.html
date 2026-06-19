@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Drawdown Governor — autonomous BSC trading agent</title>
+<meta name="description" content="A drawdown-capped autonomous trading agent for BNB Smart Chain. Survive the disqualification gate first; post a number second." />
+<link rel="stylesheet" href="/styles.css" />
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🛡️</text></svg>" />
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <span class="logo">🛡️</span>
+    <div>
+      <h1>Drawdown Governor</h1>
+      <p class="tagline">Survive the gate first · post a number second</p>
+    </div>
+  </div>
+  <div class="topbar-right">
+    <span id="mode-pill" class="pill pill-demo">demo data</span>
+    <span id="status-pill" class="pill">—</span>
+    <span id="updated" class="muted small"></span>
+    <button id="api-btn" class="ghost-btn" title="Connect to a live agent API">⚙︎ API</button>
+  </div>
+</header>
+
+<main>
+  <section class="kpis" id="kpis"></section>
+
+  <section class="charts">
+    <div class="card chart-card">
+      <div class="card-head"><h2>Equity &amp; high-water mark</h2><span class="muted small" id="equity-sub"></span></div>
+      <canvas id="equityChart" height="220"></canvas>
+    </div>
+    <div class="card chart-card">
+      <div class="card-head"><h2>Drawdown vs. caps</h2><span class="muted small">soft → kill switch · hard → disqualification</span></div>
+      <canvas id="ddChart" height="220"></canvas>
+    </div>
+    <div class="card chart-card">
+      <div class="card-head"><h2>Governor response</h2><span class="muted small">risk multiplier as the loss budget burns</span></div>
+      <canvas id="govChart" height="220"></canvas>
+    </div>
+  </section>
+
+  <section class="tables">
+    <div class="card">
+      <div class="card-head"><h2>Open positions</h2><span class="muted small" id="pos-sub"></span></div>
+      <div class="table-wrap"><table id="positions"><thead><tr>
+        <th>token</th><th class="num">weight</th><th class="num">value</th>
+        <th class="num">entry</th><th class="num">mark</th><th class="num">PnL</th>
+      </tr></thead><tbody></tbody></table></div>
+    </div>
+    <div class="card">
+      <div class="card-head"><h2>Trade log</h2><span class="muted small">on-chain, signed by the agent wallet</span></div>
+      <div class="table-wrap"><table id="trades"><thead><tr>
+        <th>time</th><th>token</th><th>side</th><th class="num">amount</th><th class="num">price</th><th>tx</th>
+      </tr></thead><tbody></tbody></table></div>
+    </div>
+  </section>
+
+  <section class="card explainer">
+    <h2>How it works</h2>
+    <p class="lede">Most entries get disqualified, not out-traded. With a hard drawdown gate, the
+      prize goes to whoever survives <em>and</em> posts a number. So the risk engine is the product —
+      the signal only has to be net positive after costs. Three layers run every 30 minutes, in order:</p>
+    <div class="layers">
+      <div class="layer">
+        <span class="layer-n">1</span><h3>Signal</h3>
+        <p>Cross-sectional momentum across the universe, filtered to tokens trading above their own
+          short EMA, gated by the CMC Fear &amp; Greed index. Decides <em>direction</em> and <em>which</em> tokens.</p>
+      </div>
+      <div class="layer">
+        <span class="layer-n">2</span><h3>Volatility target</h3>
+        <p>Each position is sized so a calm token and a wild token contribute the <em>same</em> risk.
+          Constant portfolio volatility regardless of what it holds. No single token exceeds its cap.</p>
+      </div>
+      <div class="layer">
+        <span class="layer-n">3</span><h3>Drawdown governor</h3>
+        <p>Scales <em>everything</em> by how much loss budget remains — aggressive while the buffer is
+          full, convex taper as it shrinks, flat at the soft cap. The drawdown is spent as a managed resource.</p>
+      </div>
+    </div>
+    <div class="formula">
+      <code>weight = direction × vol_target × <strong>governor_k</strong> × conviction</code>
+      <code>governor_k = clip((D_soft − drawdown) / D_soft, 0, 1) <sup>p</sup></code>
+    </div>
+    <p class="kill">
+      <strong>Kill switch.</strong> At the soft cap the agent liquidates to stablecoin and cools down,
+      so it never approaches the hard disqualification gate. A per-position stop cuts the slow bleed.
+      The agent is <strong>set-and-watch</strong>: configured once, then it signs its own trades on BNB
+      Smart Chain with zero human input. This page is read-only — you watch, you don't steer.
+    </p>
+  </section>
+
+  <footer class="foot" id="foot"></footer>
+</main>
+
+<dialog id="api-dialog">
+  <form method="dialog">
+    <h3>Connect to a live agent</h3>
+    <p class="muted small">Point this dashboard at a running Drawdown Governor API
+      (the VPS <code>/api/state</code> endpoint). Leave blank for demo data.</p>
+    <input id="api-input" type="url" placeholder="https://your-vps:8080" />
+    <div class="dialog-actions">
+      <button value="clear" class="ghost-btn">Use demo</button>
+      <button value="save" class="primary-btn">Connect</button>
+    </div>
+  </form>
+</dialog>
+
+<script src="/app.js"></script>
+</body>
+</html>

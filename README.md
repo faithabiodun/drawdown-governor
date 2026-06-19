@@ -128,9 +128,32 @@ sudo systemctl daemon-reload && sudo systemctl enable --now drawdown-governor
 journalctl -u drawdown-governor -f
 ```
 
-Run the dashboard as a second unit or `uvicorn dashboard.server:app --port 8080`. State
-survives restarts (SQLite + on-chain reconcile), so a reboot never resets the HWM or
-loses positions.
+Run the dashboard as a second unit (`deploy/drawdown-governor-dashboard.service`) or
+`uvicorn dashboard.server:app --port 8080`. State survives restarts (SQLite + on-chain
+reconcile), so a reboot never resets the HWM or loses positions.
+
+## Website (`web/`)
+
+A dependency-free dashboard that's both the live monitor and the public demo:
+
+- **On the VPS:** the dashboard unit serves `web/` at `/` and the live API at `/api/state`.
+- **On Vercel:** deploy `web/` as a static site (repo `vercel.json` → `outputDirectory: web`).
+  With no backend it renders **demo data** so judges always see a working dashboard; point it
+  at the live agent with `?api=https://your-vps:8080` or the ⚙︎ API button (CORS-enabled).
+
+It visualizes equity vs. high-water mark, drawdown against the soft/hard caps, the governor
+response curve with the live operating point, open positions with PnL, the on-chain trade
+log, and an explainer of the three-layer strategy. Read-only by design.
+
+## Live-readiness smoke test
+
+```bash
+python -m scripts.testnet_smoke                       # real CMC + wallet read + quote, no trade
+python -m scripts.testnet_smoke --execute --usd 1     # one tiny testnet swap to prove signing
+```
+
+This is the bridge between "passes offline tests" and "safe on mainnet" — run it on a BSC
+testnet wallet first and confirm the `VERIFY-WITH-KEY` field paths against the real responses.
 
 ## Pre-window checklist
 

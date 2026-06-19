@@ -138,6 +138,9 @@ class Engine:
         # --- per-trade stops ---
         self._enforce_stops(holdings, prices, c["risk"]["per_trade_stop"])
 
+        # refresh holdings post-trade for an accurate snapshot
+        self._snapshot_positions(self.twak.portfolio(), prices)
+        self.store.set_fng(fng)
         log().info("cycle ok equity=%.2f hwm=%.2f dd=%.3f gov_k=%.3f trades=%d longs=%d",
                    equity, hwm, dd, gov_k, tc, len(longs))
         self._log(equity, hwm, dd, gov_k)
@@ -244,6 +247,32 @@ class Engine:
             self.store.log_trade(sym, "kill", qty * prices.get(sym, 0.0),
                                  prices.get(sym, 0.0), res.get("tx_hash"))
             self.store.clear_entry(sym)
+
+    def _snapshot_positions(self, holdings: dict, prices: dict) -> None:
+        entries = self.store.get_entries()
+        equity = self._equity(holdings, prices)
+        out: list[dict] = []
+        for sym, qty in holdings.items():
+            if sym == self.stable or qty <= 0:
+                continue
+            price = prices.get(sym, 0.0)
+            value = qty * price
+            entry = entries.get(sym)
+            pnl_pct = ((price - entry) / entry * 100) if entry else None
+            out.append({
+                "token": sym, "qty": qty, "price": price, "value": value,
+                "weight": (value / equity) if equity > 0 else 0.0,
+                "entry": entry, "pnl_pct": pnl_pct,
+            })
+        out.sort(key=lambda p: p["value"], reverse=True)
+        # include the stable sleeve for a complete equity picture
+        stable_qty = holdings.get(self.stable, 0.0)
+        if stable_qty > 0:
+            out.append({"token": self.stable, "qty": stable_qty, "price": 1.0,
+                        "value": stable_qty,
+                        "weight": (stable_qty / equity) if equity > 0 else 0.0,
+                        "entry": None, "pnl_pct": None})
+        self.store.set_positions(out)
 
     def _log(self, equity, hwm, dd, gov_k) -> None:
         self.store.log_cycle(equity, hwm, dd, gov_k, self.store.get_trade_count())
