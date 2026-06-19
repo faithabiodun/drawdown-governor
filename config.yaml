@@ -1,0 +1,65 @@
+# Drawdown Governor — the only control surface.
+# Edit once, register the wallet, then watch the dashboard. Do not touch mid-window.
+
+contest:
+  # On-chain registration target. Verify on bsctrace BEFORE the window opens.
+  registry_contract: "0x212c61b9b72c95d95bf29cf032f5e5635629aed5"
+  chain_id: 56                 # BNB Smart Chain mainnet
+  window_start_utc: "2026-06-22T00:00:00Z"
+  window_end_utc:   "2026-06-28T23:59:59Z"
+  min_trade_count: 0           # set to the enforced contest minimum once known
+
+risk:
+  d_soft: 0.22                 # internal drawdown ceiling (kill switch trips here)
+  d_hard: 0.30                 # contest disqualification gate — never reach
+  governor_p: 1.5              # convex taper exponent
+  cooldown_hours: 6            # flat period after a kill-switch trip
+  per_trade_stop: 0.08         # exit a single position down >8% from entry
+
+vol_target:
+  base_sigma: 0.012            # hourly portfolio vol budget (~1.2%)
+  ewma_lambda: 0.94
+  seed_candles: 48             # hourly candles pulled at startup to seed variance
+  sigma_floor: 0.002           # floor on per-token vol so a flat pair can't blow up size
+  max_per_token: 0.20          # no single token > 20% of equity
+  gross_max: 1.0               # no spot leverage
+
+signal:
+  top_n: 5                     # positions held (cut to 3 under Extreme Greed)
+  ema_window_hours: 24         # trend filter: price must be above this EMA
+  conviction_min: 0.5
+  conviction_max: 1.0
+
+fear_greed:
+  extreme_fear_below: 25       # halve sigma_target
+  extreme_greed_above: 80      # cut N to 3, tighten stops
+
+execution:
+  stable: "USDT"
+  rebalance_band: 0.04         # min target-vs-current weight gap to act
+  rebalance_band_relaxed: 0.02 # used if behind on trade count late in window
+  loop_interval_minutes: 30
+
+infra:
+  db_path: "drawdown_governor.sqlite"
+  dashboard_host: "0.0.0.0"
+  dashboard_port: 8080
+
+# The fixed eligible universe: the 149 BEP-20 tokens on the CMC contest list.
+# Populate at build time from the official list. Symbols must match what CMC/TWAK use.
+# NOTE: the entries below are PLACEHOLDER EXAMPLES so the mock dry run has something
+# to trade. Replace this whole list with the official 149 tokens before the window.
+universe:
+  - USDT      # stable — leave first
+  - WBNB
+  - CAKE
+  - ETH
+  - BTCB
+  - XRP
+  - ADA
+  - DOGE
+  - LINK
+  - DOT
+  - LTC
+  - MATIC
+  # ... fill in the remaining contest tokens before the window.

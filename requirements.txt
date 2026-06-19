@@ -1,0 +1,9 @@
+numpy>=1.26
+pandas>=2.2
+apscheduler>=3.10
+pyyaml>=6.0
+fastapi>=0.110
+uvicorn>=0.29
+pytest>=8.0
+# CMC AI Agent Hub (MCP) client, Trust Wallet Agent Kit, BNB AI Agent SDK:
+# install per their live docs and wire into agent/data.py, execution.py, registry.py.

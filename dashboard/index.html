@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Drawdown Governor</title>
+<style>
+  :root { color-scheme: dark; }
+  body { font: 14px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace;
+         background:#0b0e14; color:#cdd6f4; margin:0; padding:24px; }
+  h1 { font-size:18px; margin:0 0 4px; }
+  .sub { color:#7f849c; margin-bottom:20px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr));
+          gap:12px; margin-bottom:24px; }
+  .card { background:#11151f; border:1px solid #1e2433; border-radius:10px; padding:14px; }
+  .card .label { color:#7f849c; font-size:11px; text-transform:uppercase; letter-spacing:.05em; }
+  .card .value { font-size:22px; margin-top:6px; }
+  .ok { color:#a6e3a1; } .warn { color:#f9e2af; } .bad { color:#f38ba8; }
+  .bar { height:10px; background:#1e2433; border-radius:5px; overflow:hidden; margin-top:8px; }
+  .bar > span { display:block; height:100%; background:#89b4fa; }
+  table { width:100%; border-collapse:collapse; }
+  th,td { text-align:left; padding:6px 10px; border-bottom:1px solid #1e2433; }
+  th { color:#7f849c; font-weight:normal; font-size:11px; text-transform:uppercase; }
+  canvas { width:100%; height:180px; background:#11151f; border:1px solid #1e2433;
+           border-radius:10px; }
+  .section { margin-bottom:24px; }
+</style>
+</head>
+<body>
+  <h1>Drawdown Governor</h1>
+  <div class="sub">survive the gate first · post a number second</div>
+
+  <div class="grid" id="cards"></div>
+
+  <div class="section">
+    <div class="card"><div class="label">equity &amp; drawdown</div><canvas id="chart"></canvas></div>
+  </div>
+
+  <div class="section">
+    <h1>trades</h1>
+    <table id="trades"><thead><tr>
+      <th>time</th><th>token</th><th>side</th><th>amount</th><th>price</th><th>tx</th>
+    </tr></thead><tbody></tbody></table>
+  </div>
+
+<script>
+const fmt = (n, d=2) => n == null ? "—" : Number(n).toLocaleString(undefined,{maximumFractionDigits:d});
+const pct = n => n == null ? "—" : (n*100).toFixed(2) + "%";
+
+function ddClass(dd, soft, hard){
+  if (dd >= soft) return "bad";
+  if (dd >= soft*0.6) return "warn";
+  return "ok";
+}
+
+async function refresh(){
+  const s = await (await fetch("/api/state")).json();
+  const l = s.latest || {};
+  const soft = s.caps.d_soft, hard = s.caps.d_hard;
+  const dd = l.dd ?? 0;
+  const cooldown = s.cooldown_until*1000 > Date.now();
+
+  document.getElementById("cards").innerHTML = `
+    <div class="card"><div class="label">equity</div><div class="value">${fmt(l.equity)}</div></div>
+    <div class="card"><div class="label">high-water mark</div><div class="value">${fmt(s.hwm)}</div></div>
+    <div class="card"><div class="label">drawdown</div>
+      <div class="value ${ddClass(dd,soft,hard)}">${pct(dd)}</div>
+      <div class="bar"><span style="width:${Math.min(100, dd/hard*100)}%"></span></div>
+      <div class="label" style="margin-top:6px">soft ${pct(soft)} · hard ${pct(hard)}</div>
+    </div>
+    <div class="card"><div class="label">governor_k</div>
+      <div class="value">${fmt(l.governor_k,3)}</div></div>
+    <div class="card"><div class="label">trades</div>
+      <div class="value">${l.trade_count ?? 0}${s.min_trade_count?(" / "+s.min_trade_count):""}</div></div>
+    <div class="card"><div class="label">status</div>
+      <div class="value ${cooldown?'warn':'ok'}">${cooldown?'COOLDOWN':'live'}</div></div>
+  `;
+
+  drawChart(s.cycles, soft, hard);
+
+  const tb = document.querySelector("#trades tbody");
+  tb.innerHTML = (s.trades||[]).map(t => `<tr>
+    <td>${new Date(t.ts*1000).toLocaleString()}</td>
+    <td>${t.token}</td><td>${t.side}</td>
+    <td>${fmt(t.amount)}</td><td>${fmt(t.price,6)}</td>
+    <td>${t.tx_hash ?? ""}</td></tr>`).join("");
+}
+
+function drawChart(cycles, soft, hard){
+  const cv = document.getElementById("chart");
+  const dpr = window.devicePixelRatio || 1;
+  cv.width = cv.clientWidth*dpr; cv.height = cv.clientHeight*dpr;
+  const ctx = cv.getContext("2d"); ctx.scale(dpr,dpr);
+  const W = cv.clientWidth, H = cv.clientHeight;
+  ctx.clearRect(0,0,W,H);
+  if (!cycles || cycles.length < 2) return;
+  const eq = cycles.map(c=>c.equity);
+  const min = Math.min(...eq), max = Math.max(...eq), span = (max-min)||1;
+  const x = i => i/(cycles.length-1)*W;
+  const y = v => H - (v-min)/span*(H-20) - 10;
+  // equity line
+  ctx.strokeStyle="#89b4fa"; ctx.lineWidth=2; ctx.beginPath();
+  cycles.forEach((c,i)=>{ i?ctx.lineTo(x(i),y(c.equity)):ctx.moveTo(x(i),y(c.equity)); });
+  ctx.stroke();
+  // HWM line
+  ctx.strokeStyle="#7f849c"; ctx.setLineDash([4,4]); ctx.beginPath();
+  cycles.forEach((c,i)=>{ i?ctx.lineTo(x(i),y(c.hwm)):ctx.moveTo(x(i),y(c.hwm)); });
+  ctx.stroke(); ctx.setLineDash([]);
+}
+
+refresh();
+setInterval(refresh, 15000);
+</script>
+</body>
+</html>
