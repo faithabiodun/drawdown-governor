@@ -36,8 +36,9 @@ class Engine:
     # ---- one cycle ------------------------------------------------------------
     def cycle(self) -> None:
         c = self.cfg
-        prices = self.cmc.quotes()              # marks for equity + sizing
-        holdings = self.twak.portfolio()        # on-chain truth (or paper in mock)
+        snapshot, fng = self.cmc.market_snapshot()   # one round trip: quotes + F&G
+        prices = {s: q["price"] for s, q in snapshot.items()}
+        holdings = self.twak.portfolio()             # on-chain truth (or paper in mock)
 
         equity = self._equity(holdings, prices)
         hwm = risk.update_hwm(self.store.get_hwm(), equity)
@@ -58,28 +59,29 @@ class Engine:
             return
         gov_k = risk.governor_k(dd, self.d_soft, c["risk"]["governor_p"])
 
-        # --- signal ---
-        fng = self.cmc.fear_greed()
+        # --- signal: rank cheaply on quotes, then pull OHLCV only for candidates ---
         fg = c["fear_greed"]
         sigma_target = c["vol_target"]["base_sigma"] * signal.risk_switch(
             fng, fg["extreme_fear_below"], fg["extreme_greed_above"]
         )
         n = signal.top_n(fng, c["signal"]["top_n"], fg["extreme_greed_above"])
-        views = self.cmc.token_views()
-        longs = signal.momentum_select(
-            views, n,
+        views = self.cmc.token_views(snapshot)
+        ranked = signal.rank_candidates(views)
+        pool = [sym for sym, _ in ranked[: c["cmc"]["candidate_pool"]]]
+        vt = c["vol_target"]
+        hourly = self.cmc.hourly_for(pool, vt["seed_candles"])
+        longs = signal.trend_filter_select(
+            ranked, prices, hourly, n,
             ema_window=c["signal"]["ema_window_hours"],
             conv_min=c["signal"]["conviction_min"],
             conv_max=c["signal"]["conviction_max"],
         )
 
-        # --- size ---
-        vt = c["vol_target"]
+        # --- size (reuse the OHLCV already pulled for the pool) ---
         targets: dict[str, float] = {}
         for sym, conv in longs:
             sigma_tok = risk.ewma_vol(
-                self.cmc.hourly_candles(sym, vt["seed_candles"]),
-                vt["ewma_lambda"], vt["sigma_floor"],
+                hourly.get(sym, []), vt["ewma_lambda"], vt["sigma_floor"]
             )
             vtf = risk.vol_target_fraction(
                 sigma_tok, sigma_target, vt["max_per_token"], vt["sigma_floor"]
@@ -191,12 +193,20 @@ def build_engine(config_path: str = "config.yaml", mock: bool = False) -> Engine
     with open(config_path) as f:
         cfg = yaml.safe_load(f)
     eligible = cfg["universe"]
-    stable = cfg["execution"]["stable"]
-    cmc = CmcClient(eligible=eligible, mock=mock)
-    twak = Twak(stable=stable, mock=mock)
+    ex = cfg["execution"]
+    stable = ex["stable"]
+    cm = cfg["cmc"]
+    cmc = CmcClient(
+        eligible=eligible, mock=mock,
+        url=cm["url"], quote_unit=cm["quote_unit"], tools=cm["tools"],
+    )
+    twak = Twak(
+        stable=stable, chain=ex["chain"], slippage_pct=ex["slippage_pct"], mock=mock,
+    )
     if mock:
         # The paper model needs prices to convert between token units; stable == $1.
-        twak.price_fn = lambda t, _c=cmc, _s=stable: 1.0 if t == _s else _c.quotes().get(t, 0.0)
+        _px = {s: q["price"] for s, q in cmc._mock_quotes_full().items()}
+        twak.price_fn = lambda t, _p=_px, _s=stable: 1.0 if t == _s else _p.get(t, 0.0)
     store = Store(cfg["infra"]["db_path"])
     return Engine(cfg=cfg, cmc=cmc, twak=twak, store=store)
 

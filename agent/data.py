@@ -1,76 +1,165 @@
-"""CMC AI Agent Hub (MCP) client: quotes, 1h OHLCV, Fear & Greed, trending.
+"""CMC AI Agent Hub (MCP) client: quotes, 1h OHLCV, Fear & Greed.
 
-TODO(live-docs): wire the actual CMC MCP server. The exact tool/method names and
-auth flow must be confirmed against the live CMC AI Agent Hub docs before the window.
-This module defines the interface the rest of the engine depends on, plus a
-deterministic mock so scripts/dry_run.py and the tests run without network.
+Real path talks to the CMC MCP server (https://mcp.coinmarketcap.com/mcp) over the
+streamable-HTTP transport using the official `mcp` Python SDK, authenticating with
+the X-CMC-MCP-API-KEY header. Tool names are config-driven because the hub and the
+community server differ (cryptoQuotesLatest vs get_crypto_quotes_latest).
+
+Cost discipline: returns come straight from the quotes call (percent_change_24h/7d),
+so OHLCV is pulled only for a small ranked candidate pool each cycle, not all 149.
+
+`mock=True` produces deterministic synthetic data with no network, for dry runs/tests.
+
+VERIFY-WITH-KEY: the result-shape parsing below follows CMC's documented quote/OHLCV
+JSON. Run `scripts/check_cmc.py` once with a live key to confirm field paths before
+the window; adjust `_parse_*` if your tier returns a different envelope.
 """
 from __future__ import annotations
 
+import asyncio
+import json
 import os
 import random
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from .signal import TokenView
 
 
 @dataclass
 class CmcClient:
-    """Thin wrapper over the CMC MCP server.
-
-    Replace the method bodies with real MCP calls. Keep the signatures stable —
-    loop.py and signal.py are written against them.
-    """
     eligible: list[str]
     mock: bool = False
+    url: str = "https://mcp.coinmarketcap.com/mcp"
+    quote_unit: str = "USD"
+    tools: dict = field(default_factory=lambda: {
+        "quotes": "cryptoQuotesLatest",
+        "ohlcv": "cryptoOhlcvHistorical",
+        "fear_greed": "fearAndGreedLatest",
+    })
+    api_key_env: str = "CMC_MCP_API_KEY"
     _seed: int = 7
 
     # ---- public interface -----------------------------------------------------
+    def market_snapshot(self) -> tuple[dict[str, dict], float]:
+        """One round trip's worth of state: per-token quote dict + Fear & Greed.
+
+        Returns ({symbol: {"price", "pct_24h", "pct_7d"}}, fng).
+        """
+        if self.mock:
+            return self._mock_quotes_full(), float(os.getenv("MOCK_FNG", "55"))
+        return self._run(self._snapshot())
+
+    def hourly_for(self, symbols: list[str], count: int = 48) -> dict[str, list[float]]:
+        """Recent hourly closes (oldest -> newest) for a bounded set of symbols."""
+        if self.mock:
+            return {s: self._mock_candles(s, count) for s in symbols}
+        return self._run(self._hourly(symbols, count))
+
     def quotes(self) -> dict[str, float]:
-        """Latest spot price per eligible token."""
-        if self.mock:
-            return self._mock_quotes()
-        raise NotImplementedError("Wire CMC MCP `quotes` here (confirm tool name in live docs).")
+        """Spot price per eligible token (marks for equity + sizing)."""
+        snap, _ = self.market_snapshot()
+        return {s: q["price"] for s, q in snap.items()}
 
-    def hourly_candles(self, token: str, count: int = 48) -> list[float]:
-        """Recent hourly closes (oldest -> newest), length up to `count`."""
-        if self.mock:
-            return self._mock_candles(token, count)
-        raise NotImplementedError("Wire CMC MCP 1h OHLCV here.")
-
-    def fear_greed(self) -> float:
-        """CMC Fear & Greed index, 0..100."""
-        if self.mock:
-            return float(os.getenv("MOCK_FNG", "55"))
-        raise NotImplementedError("Wire CMC MCP Fear & Greed here.")
-
-    def token_views(self) -> list[TokenView]:
-        """Assemble per-token views (price + 24h/7d return + hourly series) for the signal."""
-        prices = self.quotes()
+    def token_views(self, snapshot: dict[str, dict] | None = None) -> list[TokenView]:
+        """Per-token views for ranking, built from the quotes call (no OHLCV)."""
+        snap = snapshot if snapshot is not None else self.market_snapshot()[0]
         views: list[TokenView] = []
         for sym in self.eligible:
-            if sym not in prices:
+            q = snap.get(sym)
+            if not q:
                 continue
-            hourly = self.hourly_candles(sym, 48 * 7)  # ~7d of hourly for the 7d return
-            ret_24h = self._ret(hourly, 24)
-            ret_7d = self._ret(hourly, 24 * 7)
-            views.append(
-                TokenView(
-                    symbol=sym,
-                    price=prices[sym],
-                    ret_24h=ret_24h,
-                    ret_7d=ret_7d,
-                    prices_hourly=hourly,
-                )
-            )
+            views.append(TokenView(
+                symbol=sym,
+                price=q["price"],
+                ret_24h=q.get("pct_24h", 0.0) / 100.0,
+                ret_7d=q.get("pct_7d", 0.0) / 100.0,
+                prices_hourly=[],   # filled later only for ranked candidates
+            ))
         return views
 
-    # ---- helpers --------------------------------------------------------------
+    # ---- MCP plumbing ---------------------------------------------------------
+    def _headers(self) -> dict[str, str]:
+        key = os.getenv(self.api_key_env)
+        if not key:
+            raise RuntimeError(f"{self.api_key_env} not set — needed for the CMC MCP server")
+        return {"X-CMC-MCP-API-KEY": key}
+
+    def _run(self, coro):
+        return asyncio.run(coro)
+
+    async def _with_session(self, fn):
+        from mcp import ClientSession
+        from mcp.client.streamable_http import streamablehttp_client
+        async with streamablehttp_client(self.url, headers=self._headers()) as (read, write, _):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                return await fn(session)
+
     @staticmethod
-    def _ret(series: list[float], lookback: int) -> float:
-        if len(series) <= lookback or series[-1 - lookback] <= 0:
-            return 0.0
-        return series[-1] / series[-1 - lookback] - 1.0
+    def _payload(result) -> dict | list:
+        """Extract JSON from an MCP CallToolResult's text content."""
+        for block in result.content:
+            text = getattr(block, "text", None)
+            if text:
+                return json.loads(text)
+        return {}
+
+    async def _snapshot(self):
+        async def fn(session):
+            quotes_raw = await session.call_tool(self.tools["quotes"], {
+                "symbol": ",".join(self.eligible),
+                "convert": self.quote_unit,
+            })
+            fng_raw = await session.call_tool(self.tools["fear_greed"], {})
+            return self._parse_quotes(self._payload(quotes_raw)), self._parse_fng(self._payload(fng_raw))
+        return await self._with_session(fn)
+
+    async def _hourly(self, symbols, count):
+        async def fn(session):
+            out: dict[str, list[float]] = {}
+            for sym in symbols:
+                raw = await session.call_tool(self.tools["ohlcv"], {
+                    "symbol": sym,
+                    "convert": self.quote_unit,
+                    "interval": "hourly",
+                    "count": count,
+                })
+                out[sym] = self._parse_ohlcv(self._payload(raw))
+            return out
+        return await self._with_session(fn)
+
+    # ---- tolerant parsers (VERIFY-WITH-KEY) -----------------------------------
+    def _parse_quotes(self, data) -> dict[str, dict]:
+        body = data.get("data", data) if isinstance(data, dict) else {}
+        out: dict[str, dict] = {}
+        for sym, entry in body.items():
+            rec = entry[0] if isinstance(entry, list) else entry
+            q = rec.get("quote", {}).get(self.quote_unit, {})
+            out[sym] = {
+                "price": q.get("price", 0.0),
+                "pct_24h": q.get("percent_change_24h", 0.0),
+                "pct_7d": q.get("percent_change_7d", 0.0),
+            }
+        return out
+
+    def _parse_fng(self, data) -> float:
+        body = data.get("data", data) if isinstance(data, dict) else data
+        if isinstance(body, list) and body:
+            body = body[0]
+        if isinstance(body, dict):
+            return float(body.get("value", body.get("score", 50)))
+        return 50.0
+
+    def _parse_ohlcv(self, data) -> list[float]:
+        body = data.get("data", data) if isinstance(data, dict) else data
+        quotes = body.get("quotes", body) if isinstance(body, dict) else body
+        closes: list[float] = []
+        for row in quotes or []:
+            q = row.get("quote", {}).get(self.quote_unit, row) if isinstance(row, dict) else {}
+            c = q.get("close")
+            if c is not None:
+                closes.append(float(c))
+        return closes  # CMC returns oldest->newest
 
     # ---- mock data (deterministic per token) ----------------------------------
     def _rng(self, token: str) -> random.Random:
@@ -87,5 +176,12 @@ class CmcClient:
             out.append(max(price, 1e-6))
         return out
 
-    def _mock_quotes(self) -> dict[str, float]:
-        return {sym: self._mock_candles(sym, 2)[-1] for sym in self.eligible}
+    def _mock_quotes_full(self) -> dict[str, dict]:
+        out: dict[str, dict] = {}
+        for sym in self.eligible:
+            series = self._mock_candles(sym, 24 * 7 + 1)
+            price = series[-1]
+            pct_24h = (price / series[-25] - 1) * 100 if len(series) > 25 else 0.0
+            pct_7d = (price / series[0] - 1) * 100
+            out[sym] = {"price": price, "pct_24h": pct_24h, "pct_7d": pct_7d}
+        return out

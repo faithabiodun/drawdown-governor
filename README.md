@@ -31,9 +31,9 @@ Soft cap `D_soft = 0.22` trips the kill switch and a 6h cooldown. Hard gate
 | `agent/risk.py` | EWMA vol, vol target, governor, stops, kill switch (pure, tested) |
 | `agent/signal.py` | momentum, trend filter, fear-greed switch (pure, tested) |
 | `agent/state.py` | SQLite: HWM, entries, trade count, telemetry (survives restarts) |
-| `agent/data.py` | CMC AI Agent Hub (MCP) client — **stub + mock**, wire to live docs |
-| `agent/execution.py` | Trust Wallet Agent Kit wrappers — **stub + paper mode**, wire to live docs |
-| `agent/registry.py` | BNB AI Agent SDK on-chain registration — **stub**, wire to live docs |
+| `agent/data.py` | CMC MCP client (streamable-HTTP, `cryptoQuotesLatest`/`cryptoOhlcvHistorical`/`fearAndGreedLatest`) + mock |
+| `agent/execution.py` | Trust Wallet Agent Kit CLI wrappers (`twak swap … --chain bsc --json`) + paper mode |
+| `agent/registry.py` | BNB AI Agent SDK ERC-8004 on-chain registration (`bnbagent`) |
 | `agent/loop.py` | scheduler + 30-min decision cycle orchestration |
 | `dashboard/` | read-only FastAPI monitor (also the demo) |
 | `scripts/dry_run.py` | 48h dry run, execution mocked |
@@ -44,29 +44,45 @@ Soft cap `D_soft = 0.22` trips the kill switch and a 6h cooldown. Hard gate
 ```bash
 python -m venv .venv && . .venv/Scripts/activate   # Windows; use bin/activate on *nix
 pip install -r requirements.txt
+npm i -g @trustwallet/cli                           # the TWAK CLI (separate from pip)
+cp .env.example .env                                # then fill in keys (gitignored)
 
-pytest -q                                          # prove the risk engine
+pytest -q                                          # prove the risk + signal engine (17 tests)
 python -m scripts.dry_run --mock --cycles 96       # 48h paper run, asserts no path to 30%
 python -m scripts.inject_drawdown --mock           # kill switch + cooldown test
 
 uvicorn dashboard.server:app --host 0.0.0.0 --port 8080   # live monitor
 ```
 
-## What is real vs. what needs wiring
+## What is real vs. what still needs your inputs
 
-**Real and tested now (offline, deterministic):** the risk engine, the signal math,
-SQLite state, the orchestration loop, the dashboard, and both scripts — all runnable
-via `--mock` with synthetic data and a paper portfolio.
+**Built and wired against the live APIs:**
 
-**Stubbed, must be wired against live docs before the window** (each raises
-`NotImplementedError` outside mock mode, with a pointer to what to confirm):
+- `agent/data.py` — CMC MCP over streamable-HTTP via the `mcp` SDK, `X-CMC-MCP-API-KEY`
+  auth, config-driven tool names. Returns come from the quotes call; OHLCV is pulled
+  only for a ranked candidate pool (`cmc.candidate_pool`) to conserve API credits.
+- `agent/execution.py` — `twak` CLI wrappers with `--chain bsc --json`; amounts in
+  FROM units; password via env/keychain, never the command line.
+- `agent/registry.py` — `bnbagent` ERC-8004 registration; secrets from env.
 
-- `agent/data.py` — CMC MCP tool names + auth.
-- `agent/execution.py` — exact `twak` CLI flags / SDK calls; agent-wallet mode.
-- `agent/registry.py` — BNB AI Agent SDK registration call + ABI.
+**Tested offline, deterministic:** risk engine, signal math, SQLite state, the loop,
+dashboard, and scripts — all runnable via `--mock` (synthetic data + paper portfolio),
+no network or keys.
 
-Also fill in the real 149-token `universe:` list and the enforced `min_trade_count`
-in `config.yaml`.
+**Your inputs before going live (none are code — they're config/secrets/verification):**
+
+1. Fill `config.yaml` `universe:` with the **real 149 tokens** (current list is marked
+   placeholders) and set the enforced `min_trade_count`.
+2. Put real keys in `.env` (`CMC_MCP_API_KEY`, `PRIVATE_KEY`, `WALLET_PASSWORD`,
+   `TWAK_WALLET_PASSWORD`).
+3. Run `python -m scripts.check_cmc` once with the live key — it confirms the CMC tool
+   names and JSON field paths and tells you if any `_parse_*` in `data.py` needs a tweak.
+   Field shapes are marked `VERIFY-WITH-KEY` in the source.
+4. Configure TWAK agent-wallet rule limits (per-asset cap, allowed token list, per-trade
+   ceiling) in the TWAK dashboard.
+5. Confirm whether the contest registers via the standard ERC-8004 registry the SDK
+   targets or the custom contract `0x212c…aed5` (marked `VERIFY-WITH-DOCS` in
+   `registry.py`), then run `python -m agent.registry` and verify on bsctrace.
 
 ## Pre-window checklist
 

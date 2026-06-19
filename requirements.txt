@@ -5,5 +5,7 @@ pyyaml>=6.0
 fastapi>=0.110
 uvicorn>=0.29
 pytest>=8.0
-# CMC AI Agent Hub (MCP) client, Trust Wallet Agent Kit, BNB AI Agent SDK:
-# install per their live docs and wire into agent/data.py, execution.py, registry.py.
+mcp>=1.0                # CMC AI Agent Hub MCP client (streamable-HTTP transport)
+python-dotenv>=1.0     # load PRIVATE_KEY / WALLET_PASSWORD / CMC_MCP_API_KEY from .env
+bnbagent>=0.1          # BNB AI Agent SDK (ERC-8004 on-chain registration)
+# Trust Wallet Agent Kit CLI is a separate npm install:  npm i -g @trustwallet/cli

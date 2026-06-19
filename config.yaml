@@ -36,9 +36,23 @@ fear_greed:
 
 execution:
   stable: "USDT"
+  chain: "bsc"                  # TWAK --chain key
   rebalance_band: 0.04         # min target-vs-current weight gap to act
   rebalance_band_relaxed: 0.02 # used if behind on trade count late in window
   loop_interval_minutes: 30
+  slippage_pct: 1.0            # TWAK --slippage (max 50)
+
+# CMC AI Agent Hub (MCP). API key from CMC_MCP_API_KEY env var (never commit it).
+# Tool names default to the shinzo-labs/official CMC MCP naming; if your hub uses
+# the get_* convention (get_crypto_quotes_latest etc.) override them here.
+cmc:
+  url: "https://mcp.coinmarketcap.com/mcp"
+  quote_unit: "USD"
+  candidate_pool: 15           # how many top-ranked tokens get OHLCV pulled per cycle
+  tools:
+    quotes: "cryptoQuotesLatest"
+    ohlcv: "cryptoOhlcvHistorical"
+    fear_greed: "fearAndGreedLatest"
 
 infra:
   db_path: "drawdown_governor.sqlite"

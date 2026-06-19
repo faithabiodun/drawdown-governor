@@ -57,40 +57,48 @@ def top_n(fng: float, base_n: int, extreme_greed_above: float = 80) -> int:
     return base_n
 
 
-def momentum_select(
-    views: list[TokenView],
+def rank_candidates(views: list[TokenView]) -> list[tuple[str, float]]:
+    """Rank the whole universe by averaged z-scored 24h/7d return.
+
+    Cheap — needs only the return fields from a single quotes call, no OHLCV.
+    Returns (symbol, score) sorted strongest-first.
+    """
+    if not views:
+        return []
+    z24 = zscore([v.ret_24h for v in views])
+    z7 = zscore([v.ret_7d for v in views])
+    scored = [(v.symbol, 0.5 * (a + b)) for v, a, b in zip(views, z24, z7)]
+    scored.sort(key=lambda x: x[1], reverse=True)
+    return scored
+
+
+def trend_filter_select(
+    ranked: list[tuple[str, float]],
+    prices: dict[str, float],
+    hourly: dict[str, list[float]],
     n: int,
     ema_window: int = 24,
     conv_min: float = 0.5,
     conv_max: float = 1.0,
 ) -> list[tuple[str, float]]:
-    """Rank by averaged z-scored 24h/7d return, keep only uptrending tokens,
-    return the top n as (symbol, conviction)."""
-    if not views:
+    """From pre-ranked candidates, keep only those trading above their own short
+    EMA, take the top n, and attach conviction. OHLCV (`hourly`) is only needed
+    for the candidate pool, not the full universe.
+    """
+    kept: list[tuple[str, float]] = []
+    for sym, score in ranked:
+        series = hourly.get(sym)
+        if series and prices.get(sym, 0.0) > ema(series, ema_window):
+            kept.append((sym, score))
+        if len(kept) >= n:
+            break
+    if not kept:
         return []
 
-    z24 = zscore([v.ret_24h for v in views])
-    z7 = zscore([v.ret_7d for v in views])
-    scored: list[tuple[TokenView, float]] = [
-        (v, 0.5 * (a + b)) for v, a, b in zip(views, z24, z7)
-    ]
-
-    # Trend filter: price must be above its own short EMA.
-    trending = [
-        (v, s) for v, s in scored
-        if v.prices_hourly and v.price > ema(v.prices_hourly, ema_window)
-    ]
-    if not trending:
-        return []
-
-    trending.sort(key=lambda x: x[1], reverse=True)
-    chosen = trending[:n]
-
-    # Conviction = normalized rank strength within the chosen set, clipped.
-    scores = [s for _, s in chosen]
+    scores = [s for _, s in kept]
     lo, hi = min(scores), max(scores)
     out: list[tuple[str, float]] = []
-    for v, s in chosen:
+    for sym, s in kept:
         norm = 1.0 if hi == lo else (s - lo) / (hi - lo)
-        out.append((v.symbol, clip(conv_min + norm * (conv_max - conv_min), conv_min, conv_max)))
+        out.append((sym, clip(conv_min + norm * (conv_max - conv_min), conv_min, conv_max)))
     return out
