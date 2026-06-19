@@ -1,19 +1,30 @@
 """Scheduler + cycle orchestration. The 30-minute decision loop.
 
-Order each cycle: read truth from chain -> governor -> signal -> size ->
+Order each cycle: read truth from chain -> validate -> governor -> signal -> size ->
 cost-gated rebalance -> per-trade stops -> log. Deterministic downstream of the signal.
+
+Production safety model:
+- A failure in any cycle is logged and swallowed; the scheduler keeps firing. A
+  missed cycle is survivable; a crashed process near the cap is not.
+- If the portfolio can't be fully and safely valued (a held token has no price), the
+  cycle SKIPS — it does not trade and does not flatten. Acting on mis-valued equity is
+  how you breach the cap from either direction.
+- The trade count and entry prices advance only after a swap actually confirms.
+- Each rebalance leg is isolated: one failed swap doesn't abort the rest of the cycle.
 """
 from __future__ import annotations
 
 import time
 from dataclasses import dataclass
+from datetime import datetime
 
-import yaml
 from apscheduler.schedulers.blocking import BlockingScheduler
 
 from . import risk, signal
+from .config import load_config
 from .data import CmcClient
-from .execution import Twak
+from .execution import SwapError, Twak
+from .obs import log, setup_logging
 from .state import Store
 
 
@@ -33,26 +44,47 @@ class Engine:
     def d_soft(self) -> float:
         return self.cfg["risk"]["d_soft"]
 
+    # ---- scheduler entry point (never raises) ---------------------------------
+    def cycle_safe(self) -> None:
+        try:
+            self.cycle()
+        except Exception:  # noqa: BLE001 — last line of defense; keep the loop alive
+            log().exception("cycle failed — skipping this interval, loop continues")
+
     # ---- one cycle ------------------------------------------------------------
     def cycle(self) -> None:
         c = self.cfg
-        snapshot, fng = self.cmc.market_snapshot()   # one round trip: quotes + F&G
+        snapshot, fng = self.cmc.market_snapshot()   # validated; raises if unusable
         prices = {s: q["price"] for s, q in snapshot.items()}
-        holdings = self.twak.portfolio()             # on-chain truth (or paper in mock)
+        holdings = self.twak.portfolio()             # on-chain truth
+        self._reconcile_entries(holdings)
+
+        # FAIL-SAFE: refuse to act if any held position can't be priced.
+        unpriced = [t for t, q in holdings.items()
+                    if t != self.stable and q > 0 and prices.get(t, 0.0) <= 0]
+        if unpriced:
+            log().error("held tokens unpriced %s — skipping cycle (no trade, no flatten)", unpriced)
+            return
 
         equity = self._equity(holdings, prices)
+        if equity <= 0:
+            log().error("non-positive equity %.4f — skipping cycle", equity)
+            return
         hwm = risk.update_hwm(self.store.get_hwm(), equity)
         self.store.set_hwm(hwm)
         dd = risk.drawdown(hwm, equity)
+        now = time.time()
 
         # --- cooldown gate ---
-        now = time.time()
         if now < self.store.get_cooldown_until():
+            log().info("cooldown active; equity=%.2f dd=%.3f", equity, dd)
             self._log(equity, hwm, dd, 0.0)
             return
 
         # --- governor / kill switch ---
         if risk.kill_switch_tripped(dd, self.d_soft):
+            log().warning("KILL SWITCH dd=%.3f >= d_soft=%.3f — flattening to %s",
+                          dd, self.d_soft, self.stable)
             self._flatten_to_stable(holdings, prices)
             self.store.set_cooldown_until(now + c["risk"]["cooldown_hours"] * 3600)
             self._log(equity, hwm, dd, 0.0)
@@ -80,16 +112,12 @@ class Engine:
         # --- size (reuse the OHLCV already pulled for the pool) ---
         targets: dict[str, float] = {}
         for sym, conv in longs:
-            sigma_tok = risk.ewma_vol(
-                hourly.get(sym, []), vt["ewma_lambda"], vt["sigma_floor"]
-            )
-            vtf = risk.vol_target_fraction(
-                sigma_tok, sigma_target, vt["max_per_token"], vt["sigma_floor"]
-            )
+            sigma_tok = risk.ewma_vol(hourly.get(sym, []), vt["ewma_lambda"], vt["sigma_floor"])
+            vtf = risk.vol_target_fraction(sigma_tok, sigma_target, vt["max_per_token"], vt["sigma_floor"])
             targets[sym] = risk.position_weight(1.0, vtf, gov_k, conv)
         targets = risk.normalize_gross(targets, vt["gross_max"])
 
-        # --- cost-gated rebalance ---
+        # --- cost-gated rebalance (each leg isolated) ---
         band = self._rebalance_band(now)
         tc = self.store.get_trade_count()
         for sym in self.cmc.eligible:
@@ -98,15 +126,40 @@ class Engine:
             cur = self._weight(sym, holdings, equity, prices)
             tgt = targets.get(sym, 0.0)
             delta = tgt - cur
-            if abs(delta) > band and self._edge_beats_cost(sym, delta, equity):
-                self._rebalance(sym, delta, equity, prices)
-                tc += 1
+            if abs(delta) <= band:
+                continue
+            try:
+                if self._edge_beats_cost(sym, delta, equity) and self._rebalance(sym, delta, tgt, equity, prices):
+                    tc += 1
+            except (SwapError, RuntimeError) as e:
+                log().error("rebalance %s skipped: %s", sym, e)
         self.store.set_trade_count(tc)
 
         # --- per-trade stops ---
         self._enforce_stops(holdings, prices, c["risk"]["per_trade_stop"])
 
+        log().info("cycle ok equity=%.2f hwm=%.2f dd=%.3f gov_k=%.3f trades=%d longs=%d",
+                   equity, hwm, dd, gov_k, tc, len(longs))
         self._log(equity, hwm, dd, gov_k)
+
+    # ---- startup --------------------------------------------------------------
+    def reconcile_startup(self) -> None:
+        """Rebuild a coherent view from chain + SQLite after a (re)start."""
+        holdings = self.twak.portfolio()
+        snapshot, _ = self.cmc.market_snapshot()
+        prices = {s: q["price"] for s, q in snapshot.items()}
+        equity = self._equity(holdings, prices)
+        hwm = self.store.get_hwm()
+        self._reconcile_entries(holdings)
+        log().info("startup reconcile: equity=%.2f stored_hwm=%s trade_count=%d positions=%s",
+                   equity, f"{hwm:.2f}" if hwm else "none", self.store.get_trade_count(),
+                   {t: q for t, q in holdings.items() if t != self.stable and q > 0})
+
+    def _reconcile_entries(self, holdings: dict) -> None:
+        """Drop entry rows for tokens no longer held (manual sells, prior full exits)."""
+        for sym in list(self.store.get_entries()):
+            if holdings.get(sym, 0.0) <= 0:
+                self.store.clear_entry(sym)
 
     # ---- helpers --------------------------------------------------------------
     def _equity(self, holdings: dict, prices: dict) -> float:
@@ -127,14 +180,13 @@ class Engine:
         ex = self.cfg["execution"]
         min_tc = self.cfg["contest"].get("min_trade_count", 0)
         if min_tc and self.store.get_trade_count() < min_tc:
-            end = self.cfg["contest"].get("window_end_utc")
-            # Simple heuristic: relax in the back third of the window.
-            if end and now > self._back_third_start():
+            if now > self._back_third_start():
+                log().info("behind on trade count (%d/%d) in back third — relaxing band",
+                           self.store.get_trade_count(), min_tc)
                 return ex["rebalance_band_relaxed"]
         return ex["rebalance_band"]
 
     def _back_third_start(self) -> float:
-        from datetime import datetime, timezone
         c = self.cfg["contest"]
         s = datetime.fromisoformat(c["window_start_utc"].replace("Z", "+00:00")).timestamp()
         e = datetime.fromisoformat(c["window_end_utc"].replace("Z", "+00:00")).timestamp()
@@ -146,33 +198,37 @@ class Engine:
             return False
         q = self.twak.quote(notional, self.stable, sym)
         cost = q.get("fee", 0.0) + q.get("price_impact", 0.0)
-        # Expected move proxy: the size of the rebalance gap itself must clear cost.
         return abs(delta) > cost
 
-    def _rebalance(self, sym, delta, equity, prices) -> None:
-        # `delta` is a target-minus-current weight; convert to a `from`-token amount.
-        notional = abs(delta) * equity            # USD value to move
+    def _rebalance(self, sym, delta, tgt, equity, prices) -> bool:
+        """Execute one rebalance leg. Returns True iff a swap confirmed."""
+        notional = abs(delta) * equity
         price = prices.get(sym, 0.0)
         if price <= 0:
-            return
+            return False
         if delta > 0:
-            # Buy `sym` with stable. Amount is in stable units (USD ~ stable price).
-            res = self.twak.swap(notional, self.stable, sym)
+            res = self.twak.swap(notional, self.stable, sym)   # buy: amount in stable units
             self.store.set_entry(sym, price)
             self.store.log_trade(sym, "buy", notional, price, res.get("tx_hash"))
         else:
-            # Sell `sym` for stable. Amount is in `sym` token units.
             qty = notional / price
-            res = self.twak.swap(qty, sym, self.stable)
+            res = self.twak.swap(qty, sym, self.stable)         # sell: amount in token units
             self.store.log_trade(sym, "sell", notional, price, res.get("tx_hash"))
+            if tgt <= 1e-9:
+                self.store.clear_entry(sym)
+        return True
 
     def _enforce_stops(self, holdings, prices, stop) -> None:
-        entries = self.store.get_entries()
-        for sym, entry in entries.items():
+        for sym, entry in self.store.get_entries().items():
             mark = prices.get(sym, 0.0)
             qty = holdings.get(sym, 0.0)
-            if qty > 0 and risk.stop_hit(entry, mark, stop):
-                res = self.twak.swap(qty, sym, self.stable)   # sell full position (token units)
+            if qty > 0 and mark > 0 and risk.stop_hit(entry, mark, stop):
+                try:
+                    res = self.twak.swap(qty, sym, self.stable)
+                except (SwapError, RuntimeError) as e:
+                    log().error("stop-out %s FAILED (position still open): %s", sym, e)
+                    continue
+                log().warning("stop-out %s at %.6g (entry %.6g)", sym, mark, entry)
                 self.store.log_trade(sym, "stop", qty * mark, mark, res.get("tx_hash"))
                 self.store.clear_entry(sym)
 
@@ -180,18 +236,21 @@ class Engine:
         for sym, qty in holdings.items():
             if sym == self.stable or qty <= 0:
                 continue
-            res = self.twak.swap(qty, sym, self.stable)       # sell full position (token units)
-            self.store.log_trade(sym, "kill", qty * prices.get(sym, 0.0), prices.get(sym, 0.0),
-                                 res.get("tx_hash"))
+            try:
+                res = self.twak.swap(qty, sym, self.stable)
+            except (SwapError, RuntimeError) as e:
+                log().error("FLATTEN %s FAILED (still exposed): %s", sym, e)
+                continue
+            self.store.log_trade(sym, "kill", qty * prices.get(sym, 0.0),
+                                 prices.get(sym, 0.0), res.get("tx_hash"))
             self.store.clear_entry(sym)
 
     def _log(self, equity, hwm, dd, gov_k) -> None:
         self.store.log_cycle(equity, hwm, dd, gov_k, self.store.get_trade_count())
 
 
-def build_engine(config_path: str = "config.yaml", mock: bool = False) -> Engine:
-    with open(config_path) as f:
-        cfg = yaml.safe_load(f)
+def build_engine(config_path: str = "config.yaml", mock: bool = False, live: bool = True) -> Engine:
+    cfg = load_config(config_path, live=live and not mock)
     eligible = cfg["universe"]
     ex = cfg["execution"]
     stable = ex["stable"]
@@ -204,7 +263,6 @@ def build_engine(config_path: str = "config.yaml", mock: bool = False) -> Engine
         stable=stable, chain=ex["chain"], slippage_pct=ex["slippage_pct"], mock=mock,
     )
     if mock:
-        # The paper model needs prices to convert between token units; stable == $1.
         _px = {s: q["price"] for s, q in cmc._mock_quotes_full().items()}
         twak.price_fn = lambda t, _p=_px, _s=stable: 1.0 if t == _s else _p.get(t, 0.0)
     store = Store(cfg["infra"]["db_path"])
@@ -212,11 +270,22 @@ def build_engine(config_path: str = "config.yaml", mock: bool = False) -> Engine
 
 
 def main() -> None:
+    from dotenv import load_dotenv
+    load_dotenv()
+    setup_logging(logfile="logs/drawdown_governor.log")
+    log().info("Drawdown Governor starting")
+
     engine = build_engine()
+    engine.reconcile_startup()
+
     interval = engine.cfg["execution"]["loop_interval_minutes"]
-    sched = BlockingScheduler()
-    sched.add_job(engine.cycle, "interval", minutes=interval, next_run_time=None)
-    engine.cycle()  # run once immediately
+    sched = BlockingScheduler(timezone="UTC")
+    # coalesce + max_instances=1: never run two cycles at once; collapse a backlog
+    # after downtime into a single catch-up run. misfire grace tolerates brief delays.
+    sched.add_job(engine.cycle_safe, "interval", minutes=interval,
+                  coalesce=True, max_instances=1, misfire_grace_time=300)
+    engine.cycle_safe()  # run once immediately
+    log().info("scheduler started: every %d min", interval)
     sched.start()
 
 

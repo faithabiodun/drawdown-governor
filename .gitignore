@@ -4,5 +4,9 @@ __pycache__/
 venv/
 *.sqlite
 *.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
 .env
 .pytest_cache/
+logs/
+*.log

@@ -25,56 +25,87 @@ import subprocess
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
+from .net import with_retries
+from .obs import log
+
+
+class SwapError(RuntimeError):
+    """A swap leg failed. Surfaced to the loop so it does not record a fill or
+    advance the trade count. Never auto-retried (double-execution risk)."""
+
 
 @dataclass
 class Twak:
     stable: str = "USDT"
     chain: str = "bsc"
     slippage_pct: float = 1.0
+    read_timeout: float = 30.0
+    swap_timeout: float = 120.0
     mock: bool = False
     # Price source for the mock paper model only: maps token -> USD price (stable = 1).
     price_fn: Optional[Callable[[str], float]] = None
     _paper: dict[str, float] = field(default_factory=lambda: {"USDT": 0.0})
 
-    # ---- reads ----------------------------------------------------------------
+    # ---- reads (idempotent: safe to retry) ------------------------------------
     def portfolio(self) -> dict[str, float]:
         """Holdings as {token: quantity} on the configured chain. Source of truth
         for equity and restart recovery."""
         if self.mock:
             return dict(self._paper)
-        return self._parse_portfolio(self._cli(["wallet", "portfolio", "--chains", self.chain]))
+        raw = with_retries(
+            lambda: self._cli(["wallet", "portfolio", "--chains", self.chain], self.read_timeout),
+            label="twak.portfolio",
+        )
+        return self._parse_portfolio(raw)
 
     def quote(self, amount: float, frm: str, to: str) -> dict:
         """Cost/slippage estimate for the cost gate (no execution).
         Returns {'fee': frac, 'price_impact': frac}."""
         if self.mock:
             return {"price_impact": 0.0025, "fee": 0.0025}
-        raw = self._cli(self._swap_args(amount, frm, to) + ["--quote-only"])
+        raw = with_retries(
+            lambda: self._cli(self._swap_args(amount, frm, to) + ["--quote-only"], self.read_timeout),
+            label="twak.quote",
+        )
         return self._parse_quote(raw)
 
-    # ---- writes ---------------------------------------------------------------
+    # ---- writes (single attempt: NEVER retried) -------------------------------
     def swap(self, amount: float, frm: str, to: str) -> dict:
         """Execute one rebalance leg on BSC. `amount` is in FROM units.
-        Returns {'tx_hash': ..., 'received': ...}."""
+        Returns {'tx_hash': ..., 'received': ...}. Raises SwapError on failure."""
         if self.mock:
             return self._paper_swap(amount, frm, to)
-        raw = self._cli(self._swap_args(amount, frm, to))
-        return {
-            "tx_hash": raw.get("txHash") or raw.get("transactionHash"),
-            "received": raw.get("toAmount") or raw.get("received"),
-        }
+        try:
+            raw = self._cli(self._swap_args(amount, frm, to), self.swap_timeout)
+        except Exception as e:  # noqa: BLE001
+            raise SwapError(f"swap {amount} {frm}->{to} failed: {e}") from e
+        tx = raw.get("txHash") or raw.get("transactionHash")
+        if not tx:
+            raise SwapError(f"swap {amount} {frm}->{to} returned no tx hash: {raw}")
+        log().info("swap ok %s %s->%s tx=%s", amount, frm, to, tx)
+        return {"tx_hash": tx, "received": raw.get("toAmount") or raw.get("received")}
 
     # ---- CLI plumbing ---------------------------------------------------------
     def _swap_args(self, amount: float, frm: str, to: str) -> list[str]:
         return ["swap", f"{amount:.10f}".rstrip("0").rstrip("."), frm, to,
                 "--chain", self.chain, "--slippage", str(self.slippage_pct)]
 
-    def _cli(self, args: list[str]) -> dict:
-        out = subprocess.run(
-            ["twak", *args, "--json"],
-            check=True, capture_output=True, text=True,
-        )
-        return json.loads(out.stdout)
+    def _cli(self, args: list[str], timeout: float) -> dict:
+        try:
+            out = subprocess.run(
+                ["twak", *args, "--json"],
+                check=True, capture_output=True, text=True, timeout=timeout,
+            )
+        except subprocess.CalledProcessError as e:
+            raise RuntimeError(f"twak {' '.join(args)} exited {e.returncode}: "
+                               f"{(e.stderr or '').strip()[:500]}") from e
+        except subprocess.TimeoutExpired as e:
+            raise RuntimeError(f"twak {' '.join(args)} timed out after {timeout}s") from e
+        try:
+            return json.loads(out.stdout)
+        except json.JSONDecodeError as e:
+            raise RuntimeError(f"twak {' '.join(args)} returned non-JSON: "
+                               f"{out.stdout[:300]!r}") from e
 
     # ---- tolerant parsers (VERIFY-WITH-KEY) -----------------------------------
     def _parse_portfolio(self, data) -> dict[str, float]:

@@ -10,6 +10,7 @@ Each cycle == 30 min, so 96 cycles == 48h.
 import argparse
 
 from agent.loop import build_engine
+from agent.obs import setup_logging
 
 
 def main() -> None:
@@ -21,7 +22,8 @@ def main() -> None:
                     help="starting stable balance for the paper portfolio (mock only)")
     args = ap.parse_args()
 
-    engine = build_engine(args.config, mock=args.mock)
+    setup_logging(logfile=None)
+    engine = build_engine(args.config, mock=args.mock, live=False)
     if args.mock:
         engine.twak._paper = {engine.stable: args.seed_stable}
 

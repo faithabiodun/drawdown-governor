@@ -48,8 +48,13 @@ class Store:
             c.commit()
 
     def _conn(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.path)
+        # WAL lets the read-only dashboard query while the loop writes; busy_timeout
+        # avoids "database is locked" if they collide. timeout covers the connect.
+        conn = sqlite3.connect(self.path, timeout=30)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA busy_timeout=30000")
         return conn
 
     # --- meta (HWM, trade_count, cooldown_until) -------------------------------

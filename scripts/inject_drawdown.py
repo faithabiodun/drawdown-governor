@@ -9,6 +9,7 @@ import argparse
 import time
 
 from agent.loop import build_engine
+from agent.obs import setup_logging
 
 
 def main() -> None:
@@ -18,7 +19,8 @@ def main() -> None:
     ap.add_argument("--seed-stable", type=float, default=10000.0)
     args = ap.parse_args()
 
-    engine = build_engine(args.config, mock=args.mock)
+    setup_logging(logfile=None)
+    engine = build_engine(args.config, mock=args.mock, live=False)
     if args.mock:
         # Hold some risk so there is something to flatten, plus stable.
         engine.twak._paper = {engine.stable: 7800.0, "WBNB": 0.0}

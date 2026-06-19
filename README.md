@@ -84,6 +84,54 @@ no network or keys.
    targets or the custom contract `0x212c…aed5` (marked `VERIFY-WITH-DOCS` in
    `registry.py`), then run `python -m agent.registry` and verify on bsctrace.
 
+## Production hardening
+
+This runs headless with live money, so the engine is built to fail safe, not fast:
+
+- **Fail-safe data.** Quotes with non-positive/missing prices are dropped; if a *held*
+  token can't be priced, the cycle skips entirely — no trade, no flatten. F&G out of
+  range falls back to neutral. Acting on mis-valued equity is treated as the cardinal sin.
+- **Crash-proof loop.** Every cycle runs under `cycle_safe`; an exception is logged and
+  the scheduler keeps firing. `coalesce + max_instances=1 + misfire_grace` mean downtime
+  collapses into one catch-up run and cycles never overlap.
+- **Network resilience.** Idempotent reads (CMC market data, TWAK portfolio/quote) retry
+  with exponential backoff and have timeouts. **Swaps are never retried** (double-execution
+  risk) — a failed swap raises `SwapError`, is logged, and the leg is skipped.
+- **Honest state.** Trade count and entry prices advance only after a swap confirms a tx
+  hash. Entries reconcile against on-chain holdings every cycle and on startup. SQLite runs
+  in WAL mode so the dashboard reads while the loop writes.
+- **Fail-fast config.** `agent/config.py` validates the whole config at startup (soft<hard
+  cap, address format, ranges, 149-token universe for live) and refuses to start otherwise.
+- **Observability.** Structured logs to stdout (journald) + rotating file; dashboard exposes
+  `stale`/`last_cycle_age_seconds` and a `/healthz` liveness probe (503 if cycles stall).
+
+### Go-live gate
+
+```bash
+python -m scripts.preflight     # config, secrets, CMC reachable, TWAK wallet, registration
+```
+
+Every check must pass (exit 0) before trading. It also runs as the systemd `ExecStartPre`,
+so the loop cannot start unless preflight is green.
+
+## Deploy (VPS, 24/7)
+
+```bash
+sudo useradd -r -m -d /opt/drawdown-governor dg
+sudo -u dg git clone <repo> /opt/drawdown-governor && cd /opt/drawdown-governor
+sudo -u dg python -m venv .venv && sudo -u dg .venv/bin/pip install -r requirements.txt
+sudo -u dg npm i -g @trustwallet/cli      # or system-wide
+sudo -u dg cp .env.example .env           # fill in secrets + DG_REGISTERED=1 after registering
+
+sudo cp deploy/drawdown-governor.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now drawdown-governor
+journalctl -u drawdown-governor -f
+```
+
+Run the dashboard as a second unit or `uvicorn dashboard.server:app --port 8080`. State
+survives restarts (SQLite + on-chain reconcile), so a reboot never resets the HWM or
+loses positions.
+
 ## Pre-window checklist
 
 See section 11 of the design doc. The load-bearing items: register the agent wallet

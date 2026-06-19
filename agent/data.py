@@ -22,6 +22,8 @@ import os
 import random
 from dataclasses import dataclass, field
 
+from .net import with_retries
+from .obs import log
 from .signal import TokenView
 
 
@@ -37,23 +39,36 @@ class CmcClient:
         "fear_greed": "fearAndGreedLatest",
     })
     api_key_env: str = "CMC_MCP_API_KEY"
+    timeout: float = 25.0
     _seed: int = 7
 
     # ---- public interface -----------------------------------------------------
     def market_snapshot(self) -> tuple[dict[str, dict], float]:
         """One round trip's worth of state: per-token quote dict + Fear & Greed.
 
-        Returns ({symbol: {"price", "pct_24h", "pct_7d"}}, fng).
+        Returns ({symbol: {"price", "pct_24h", "pct_7d"}}, fng). Idempotent read,
+        so it is retried on transient failure. Tokens with bad/zero prices are
+        dropped (never traded on); F&G out of range falls back to neutral.
         """
         if self.mock:
-            return self._mock_quotes_full(), float(os.getenv("MOCK_FNG", "55"))
-        return self._run(self._snapshot())
+            return self._validate_quotes(self._mock_quotes_full()), float(os.getenv("MOCK_FNG", "55"))
+        snap, fng = with_retries(lambda: self._run(self._snapshot()), label="cmc.market_snapshot")
+        return self._validate_quotes(snap), self._validate_fng(fng)
 
     def hourly_for(self, symbols: list[str], count: int = 48) -> dict[str, list[float]]:
-        """Recent hourly closes (oldest -> newest) for a bounded set of symbols."""
+        """Recent hourly closes (oldest -> newest) for a bounded set of symbols.
+        Series shorter than what vol/EMA need are dropped so the caller skips them."""
         if self.mock:
-            return {s: self._mock_candles(s, count) for s in symbols}
-        return self._run(self._hourly(symbols, count))
+            raw = {s: self._mock_candles(s, count) for s in symbols}
+        else:
+            raw = with_retries(lambda: self._run(self._hourly(symbols, count)),
+                               label="cmc.hourly_for")
+        min_len = max(2, count // 2)
+        out = {s: closes for s, closes in raw.items() if len(closes) >= min_len}
+        dropped = set(symbols) - set(out)
+        if dropped:
+            log().warning("OHLCV too short, skipping: %s", ",".join(sorted(dropped)))
+        return out
 
     def quotes(self) -> dict[str, float]:
         """Spot price per eligible token (marks for equity + sizing)."""
@@ -90,10 +105,14 @@ class CmcClient:
     async def _with_session(self, fn):
         from mcp import ClientSession
         from mcp.client.streamable_http import streamablehttp_client
-        async with streamablehttp_client(self.url, headers=self._headers()) as (read, write, _):
-            async with ClientSession(read, write) as session:
-                await session.initialize()
-                return await fn(session)
+
+        async def _go():
+            async with streamablehttp_client(self.url, headers=self._headers()) as (read, write, _):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    return await fn(session)
+
+        return await asyncio.wait_for(_go(), timeout=self.timeout)
 
     @staticmethod
     def _payload(result) -> dict | list:
@@ -127,6 +146,29 @@ class CmcClient:
                 out[sym] = self._parse_ohlcv(self._payload(raw))
             return out
         return await self._with_session(fn)
+
+    # ---- validation (fail safe: drop bad data rather than trade on it) --------
+    def _validate_quotes(self, snap: dict[str, dict]) -> dict[str, dict]:
+        clean: dict[str, dict] = {}
+        for sym, q in snap.items():
+            price = q.get("price")
+            if isinstance(price, (int, float)) and price > 0:
+                clean[sym] = q
+            else:
+                log().warning("dropping %s: bad price %r", sym, price)
+        if not clean:
+            raise ValueError("no valid quotes returned — refusing to act this cycle")
+        return clean
+
+    def _validate_fng(self, fng: float) -> float:
+        try:
+            v = float(fng)
+        except (TypeError, ValueError):
+            v = -1
+        if not (0 <= v <= 100):
+            log().warning("Fear & Greed %r out of range — treating as neutral (50)", fng)
+            return 50.0
+        return v
 
     # ---- tolerant parsers (VERIFY-WITH-KEY) -----------------------------------
     def _parse_quotes(self, data) -> dict[str, dict]:

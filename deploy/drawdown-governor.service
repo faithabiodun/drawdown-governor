@@ -1,0 +1,36 @@
+# systemd unit for the Drawdown Governor trading loop.
+# Install:
+#   sudo cp deploy/drawdown-governor.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now drawdown-governor
+# Logs:  journalctl -u drawdown-governor -f   (also written to logs/drawdown_governor.log)
+
+[Unit]
+Description=Drawdown Governor — autonomous BSC trading agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=dg
+WorkingDirectory=/opt/drawdown-governor
+EnvironmentFile=/opt/drawdown-governor/.env
+# Gate startup on the preflight; the loop only runs if every check passes.
+ExecStartPre=/opt/drawdown-governor/.venv/bin/python -m scripts.preflight
+ExecStart=/opt/drawdown-governor/.venv/bin/python -m agent.loop
+
+# Resilience: always come back, but back off if it crash-loops.
+Restart=always
+RestartSec=10
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+# Hardening.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/drawdown-governor
+
+[Install]
+WantedBy=multi-user.target
